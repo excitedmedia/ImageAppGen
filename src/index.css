@@ -1,0 +1,13 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --color-line: #cfcfcf;
+  --color-tile: #f4f4f4;
+  --color-muted: #6b6b6b;
+  --color-accent: #e8572a;
+  --color-help: #f2d99a;
+}
+
+html { -webkit-font-smoothing: antialiased; }
+body { @apply bg-white text-black font-sans; }
