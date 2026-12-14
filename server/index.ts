@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { handleGenerate, UPSTREAM_TIMEOUT_MS } from '../api/generate.ts';
+import { GET as health } from '../api/health.ts';
 import { config } from './config.ts';
 
 const app = express();
@@ -65,8 +66,9 @@ function oneAtATime(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-/** Runs the shared Web-standard handler (the same code Vercel runs) behind Express. */
-async function generateRoute(req: Request, res: Response, next: NextFunction) {
+/** Runs a Web-standard handler (the same code Vercel runs from api/) behind Express. */
+function webRoute(handler: (request: globalThis.Request) => globalThis.Response | Promise<globalThis.Response>) {
+  return async (req: Request, res: Response, next: NextFunction) => {
   try {
     const clientGone = new AbortController();
     res.on('close', () => {
@@ -85,7 +87,7 @@ async function generateRoute(req: Request, res: Response, next: NextFunction) {
       duplex: 'half',
     } as RequestInit);
 
-    const response = await handleGenerate(request, { trustForwardedHost: Boolean(config.trustProxy) });
+    const response = await handler(request);
 
     res.status(response.status);
     response.headers.forEach((value, key) => res.setHeader(key, value));
@@ -97,9 +99,16 @@ async function generateRoute(req: Request, res: Response, next: NextFunction) {
   } catch (err) {
     next(err);
   }
+  };
 }
 
-app.all('/api/generate', generateLimiter, oneAtATime, generateRoute);
+app.get('/api/health', webRoute(() => health()));
+app.all(
+  '/api/generate',
+  generateLimiter,
+  oneAtATime,
+  webRoute((request) => handleGenerate(request, { trustForwardedHost: Boolean(config.trustProxy) })),
+);
 
 app.all('/api/{*rest}', (_req, res) => {
   res.status(404).json({ error: 'Not found.' });
@@ -126,5 +135,5 @@ server.on('error', (err) => {
   console.error('Failed to start server:', err.message);
   process.exit(1);
 });
-server.requestTimeout = UPSTREAM_TIMEOUT_MS + 25_000;
+server.requestTimeout = UPSTREAM_TIMEOUT_MS + 30_000; // > Vite proxy (75 s) > client (65 s)
 server.headersTimeout = 30_000;

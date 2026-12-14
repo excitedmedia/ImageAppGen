@@ -1,8 +1,8 @@
 import { fitForUpload } from './prepareUpload';
 
 export const GENERATE_ENDPOINT = '/api/generate';
-/** Longer than the server's 120 s n8n timeout, so the server's own timeout message arrives first. */
-export const REQUEST_TIMEOUT_MS = 130_000;
+/** Longer than the server's 50 s n8n timeout (Vercel caps the function at 60 s), so the server's message arrives first. */
+export const REQUEST_TIMEOUT_MS = 65_000;
 
 export class GenerationError extends Error {}
 
@@ -77,7 +77,7 @@ export async function generateImage(
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (timedOut) {
-          throw new GenerationError('The request timed out after about 2 minutes. Please try again.');
+          throw new GenerationError('The request timed out after about a minute. Please try again.');
         }
         throw err; // cancelled by caller
       }

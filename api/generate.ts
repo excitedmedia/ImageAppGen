@@ -16,7 +16,11 @@ export type ImageMime = 'image/jpeg' | 'image/png' | 'image/webp';
 
 /** Vercel rejects request bodies over 4.5 MB before the function runs; mirror that locally. */
 export const MAX_REQUEST_BYTES = 4_500_000;
-export const UPSTREAM_TIMEOUT_MS = 120_000;
+/**
+ * n8n usually answers in ~30 s. Vercel Hobby (without fluid compute) kills functions at 60 s
+ * (vercel.json maxDuration), so give up on n8n at 50 s and still answer with a clear 504.
+ */
+export const UPSTREAM_TIMEOUT_MS = 50_000;
 const MAX_RESULT_BYTES = 25 * 1024 * 1024;
 const MAX_JSON_BYTES = 40 * 1024 * 1024; // base64 inflates ~4/3
 const EXT: Record<ImageMime, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
@@ -83,6 +87,7 @@ export function describeWebhook(webhookUrl: string): string {
 
 type Stage =
   | 'config'
+  | 'ratelimit'
   | 'method'
   | 'origin'
   | 'body'
@@ -461,7 +466,57 @@ export async function handleGenerate(request: Request, opts: HandleOptions = {})
   });
 }
 
+// ---------------------------------------------------------------------------
+// Vercel entry point, with best-effort rate limiting
+// ---------------------------------------------------------------------------
+
+/**
+ * Per-instance memory: Vercel may run several instances, so this is a floor, not a guarantee.
+ * Use a Vercel Firewall rate-limit rule for a hard limit. Locally Express limits instead.
+ */
+const RATE_MAX = 20;
+const RATE_WINDOW_MS = 15 * 60_000;
+const hits = new Map<string, number[]>();
+const inFlight = new Set<string>();
+
+function clientIp(request: Request): string {
+  return (
+    request.headers.get('x-real-ip') ??
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ??
+    'unknown'
+  );
+}
+
+function overLimit(ip: string, now = Date.now()): boolean {
+  const recent = (hits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (recent.length >= RATE_MAX) {
+    hits.set(ip, recent);
+    return true;
+  }
+  recent.push(now);
+  hits.set(ip, recent);
+  if (hits.size > 5000) for (const [k, v] of hits) if (!v.some((t) => now - t < RATE_WINDOW_MS)) hits.delete(k);
+  return false;
+}
+
 /** Vercel Function entry point. */
-export function POST(request: Request): Promise<Response> {
-  return handleGenerate(request, { trustForwardedHost: true });
+export async function POST(request: Request): Promise<Response> {
+  const ip = clientIp(request);
+  if (inFlight.has(ip) || overLimit(ip)) {
+    const rid = crypto.randomUUID().slice(0, 8);
+    const busy = inFlight.has(ip);
+    makeLogger(rid).warn('ratelimit', busy ? 'generation already in flight for client' : 'rate limit exceeded', { max: RATE_MAX });
+    return jsonError(
+      429,
+      busy ? 'A generation is already in progress. Please wait for it to finish.' : 'Too many requests. Please wait a few minutes and try again.',
+      rid,
+      { 'Retry-After': busy ? '30' : String(RATE_WINDOW_MS / 1000) },
+    );
+  }
+  inFlight.add(ip);
+  try {
+    return await handleGenerate(request, { trustForwardedHost: true });
+  } finally {
+    inFlight.delete(ip);
+  }
 }
