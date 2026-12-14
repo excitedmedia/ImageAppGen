@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A web app where the user uploads two images and gets one generated image back. The browser sends both images to a local Express proxy (`POST /api/generate`). The proxy forwards them as `multipart/form-data` (fields `image1`, `image2`) to an n8n webhook and streams the binary image back. The page shows the result and offers a download. There is no mock or fake result path: every Generate makes a real call to n8n, which takes about 30 s.
+A web app where the user uploads two images and gets one generated image back. The browser sends both images to a local Express proxy (`POST /api/generate`). The proxy forwards them as `multipart/form-data` (fields `image1`, `image2`) to an n8n webhook, buffers the binary image n8n returns (capped at 25 MB), checks it, and sends it back. The page shows the result and offers a download. There is no mock or fake result path: every Generate makes a real call to n8n, which takes about 30 s.
 
 ## Commands
 
@@ -28,7 +28,7 @@ There is no test suite. To verify the backend, use curl against the running serv
 ## Configuration and secrets
 
 - `.env` holds `N8N_WEBHOOK_URL` and optional settings, and git ignores it. `.env.example` documents every variable using placeholders only. Never put the real webhook URL in `.env.example`, the source code, or anything with a `VITE_` prefix (Vite would inline it into the client bundle).
-- `server/config.ts` loads `.env` with `process.loadEnvFile`, checks every setting, and **exits at startup** if something is wrong: missing or non-https webhook URL, a half-configured auth header, out-of-range numbers. Variables already set in the shell win over `.env`.
+- `server/config.ts` loads `.env` with `process.loadEnvFile`, checks every setting, and **exits at startup** if something is wrong: missing or non-https webhook URL (plain `http` is allowed only for `localhost`/`127.0.0.1`/`::1`, e.g. a local n8n), a half-configured auth header, out-of-range numbers. Variables already set in the shell win over `.env`.
 - Optional `N8N_AUTH_HEADER_NAME`/`N8N_AUTH_HEADER_VALUE`: the proxy sends this header to n8n, to pair with Header Auth on the n8n Webhook node.
 - `HOST` defaults to `127.0.0.1`. `TRUST_PROXY` (a hop count) turns on HSTS and `upgrade-insecure-requests`. Keep both off on plain-HTTP localhost, or the page breaks.
 
@@ -37,8 +37,10 @@ There is no test suite. To verify the backend, use curl against the running serv
 ### Server (`server/index.ts`): request pipeline order matters
 For `/api/generate` the middleware runs in this order: helmet (strict CSP) → `sameOriginOnly` → rate limiter → in-flight lock (one generation per IP at a time) → multer → handler.
 
-- `sameOriginOnly` rejects cross-site `Sec-Fetch-Site` values and any `Origin` whose host differs from `Host`. The Vite dev proxy therefore must **not** use `changeOrigin` (see `vite.config.ts`). The server never sends CORS headers.
-- Multer stores files in memory, allows only fields `image1`/`image2`, max 10 MB each, and accepts no text fields.
+- `sameOriginOnly` rejects cross-site `Sec-Fetch-Site` values and any `Origin` whose host matches neither `Host` nor `X-Forwarded-Host`. The Vite dev proxy does **not** use `changeOrigin` (see `vite.config.ts`), so `Host` stays `localhost:5173` and matches the browser's `Origin`. The comment in `sameOriginOnly` that says Vite uses `changeOrigin` is out of date. The server never sends CORS headers.
+- Multer stores files in memory, allows only fields `image1`/`image2`, max 10 MB each, and accepts no text fields. Its `fileFilter` rejects files by their declared MIME type first. The handler then checks the real bytes.
+- **Limits are duplicated between client and server.** The allowed types and the 10 MB limit exist in both `src/lib/validateImage.ts` and `server/index.ts`. Change them together.
+- **Timeouts are chained:** client `AbortController` 120 s → Vite proxy 130 s (`vite.config.ts`) → upstream fetch 120 s and `server.requestTimeout` 135 s (`server/index.ts`). Raising the n8n timeout means raising all of them, outer layers longer than inner ones.
 - `server/imageType.ts` detects JPEG/PNG/WebP from the actual file bytes ("magic bytes"). It checks both the uploads and n8n's response. The response's `Content-Type` is set from the detected type, not from n8n's header, because n8n may send `application/octet-stream`.
 - Uploads are forwarded under sanitized filenames. Upstream fetch uses `redirect: 'error'`, a 120 s timeout, and aborts if the client disconnects.
 - n8n error details are logged on the server only. The client gets generic JSON `{ error }` messages, and all API errors use that shape.
